@@ -1,0 +1,765 @@
+---
+title: "Qual estimador de riqueza usar com o esforço amostral disponível?"
+author: ""
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  message    = FALSE,
+  warning    = FALSE,
+  fig.width  = 9,
+  fig.height = 6,
+  fig.align  = "center"
+)
+```
+
+# Pergunta
+
+**Com o esforço amostral típico de um inventário de consultoria, qual
+estimador de riqueza erra menos, e quanto se pode confiar nele, sabendo apenas
+o que a própria amostra mostra?**
+
+O consultor não conhece a riqueza real nem a forma da distribuição de
+abundância (SAD). O que ele consegue calcular é a **cobertura amostral** da
+própria amostra. Por isso o desenho é:
+
+1. Simular comunidades com SAD e riqueza conhecidas (4 SADs × 3 riquezas).
+2. Amostrá-las com três níveis de esforço (baixo, intermediário e alto).
+3. Verificar se a cobertura estimada acompanha a cobertura real.
+4. Medir o erro de cada estimador **por quintil de cobertura estimada**.
+5. Montar a tabela de decisão e o ranking final.
+
+# Pacotes
+
+```{r pacotes}
+library(tidyverse)
+library(vegan)     # specpool(), estimateR(), diversity()
+library(fossil)    # ICE()
+library(knitr)     # kable()
+library(patchwork) # junta os painéis da Figura 1
+
+# Cores acessíveis a pessoas com daltonismo (paleta de Okabe & Ito)
+cores_sad <- c("Uniforme" = "#0072B2", "Log-normal" = "#E69F00",
+               "Série geométrica" = "#009E73", "Linear" = "#CC79A7")
+cores_est <- c(Sobs = "#000000", Chao1 = "#E69F00", iChao1 = "#56B4E9",
+               ACE = "#009E73", Chao2 = "#0072B2", iChao2 = "#D55E00",
+               ICE = "#CC79A7", Jack1 = "#882255", Jack2 = "#999999",
+               Boot = "#B8860B")
+formas_est <- c(Sobs = 4, Chao1 = 16, iChao1 = 1, ACE = 15, Chao2 = 18,
+                iChao2 = 5, ICE = 0, Jack1 = 3, Jack2 = 8, Boot = 6)
+
+# Figuras para a revista: PDF vetorial e PNG a 1000 dpi, na pasta "figuras/"
+dir.create("figuras", showWarnings = FALSE)
+salvar_fig <- function(g, nome, largura, altura) {
+  ggsave(file.path("figuras", paste0(nome, ".pdf")), g,
+         width = largura, height = altura, device = cairo_pdf)
+  ggsave(file.path("figuras", paste0(nome, ".png")), g,
+         width = largura, height = altura, dpi = 1000)
+  g
+}
+
+set.seed(123456789)
+```
+
+# Funções geradoras
+
+## Vetor de abundâncias (forma da SAD)
+
+A log-normal e a geométrica saem em ordem decrescente (spp001 = mais
+abundante); na linear, a ordem das espécies é sorteada (o que não muda a forma
+da distribuição).
+
+- **uniforme:** quase homogênea, constante com pequeno ruído (±10%)
+- **lognormal:** muitas espécies intermediárias, poucas raras e poucas dominantes
+- **geométrica:** forte dominância de poucas espécies e muitas espécies raras
+- **linear:** abundâncias proporcionais a 1, 2, …, *S*, atribuídas por sorteio às espécies
+
+**Tamanho das comunidades e abundância mínima.** Cada comunidade tem
+N = 200 × S indivíduos (2.000, 6.000 e 14.000), e nenhuma espécie tem menos de
+5 indivíduos na comunidade. Assim, as espécies raras são raras *na amostra*,
+como em campo, sem que a comunidade tenha espécies com 1 ou 2 indivíduos na
+área inteira.
+
+Na série geométrica, a razão entre espécies consecutivas é ajustada para cada
+riqueza de modo que a espécie mais rara tenha exatamente o mínimo de 5
+indivíduos. Com uma razão fixa, as comunidades mais ricas teriam espécies com
+frações de indivíduo.
+
+```{r gerar-abundancia}
+N_POR_ESPECIE <- 200   # tamanho da comunidade: N = 200 × S
+MIN_IND       <- 5     # abundância mínima de cada espécie na comunidade
+
+# Série geométrica cuja espécie mais rara tem 'minimo' indivíduos numa comunidade de N
+serie_geometrica <- function(S, N, minimo = MIN_IND) {
+  forma <- function(R) R ^ ((seq_len(S) - 1) / (S - 1))   # R = rara / mais abundante
+  falta <- function(logR) {
+    a <- forma(exp(logR))
+    min(a) / sum(a) * N - minimo
+  }
+  logR <- uniroot(falta, c(log(1e-12), 0))$root
+  forma(exp(logR))
+}
+
+gerar_abundancia <- function(S, N,
+                             tipo = c("uniforme", "lognormal", "geometrica", "linear")) {
+  tipo <- match.arg(tipo)
+  switch(tipo,
+    uniforme   = runif(S, 0.9, 1.1),
+    lognormal  = sort(rlnorm(S, meanlog = 0, sdlog = 0.7), decreasing = TRUE),
+    geometrica = serie_geometrica(S, N),
+    linear     = sample(seq_len(S))
+  )
+}
+```
+
+## Comunidade "verdadeira"
+
+Vetor com uma linha por indivíduo, em que `S` é o número de espécies
+(riqueza real) e `N` é o número total de indivíduos.
+
+```{r gerar-comunidade}
+gerar_comunidade <- function(S, N, tipo) {
+  abund <- gerar_abundancia(S, N, tipo)
+  n_ind <- pmax(MIN_IND, round(abund / sum(abund) * N))  # reescala p/ ~N indivíduos (mín. 5/espécie)
+  especies <- paste0("spp", sprintf("%03d", seq_len(S)))
+  rep(especies, n_ind)
+}
+```
+
+# Forma das distribuições de abundância
+
+```{r demo-sad}
+# Ordem usada na simulação (não alterar: muda a sequência de sorteios)
+distribuicoes <- c("uniforme", "lognormal", "geometrica", "linear")
+S_demo <- 30    # riqueza usada só para ilustrar as formas
+N_demo <- N_POR_ESPECIE * S_demo   # 6.000 indivíduos
+
+demo_sad <- map_dfr(distribuicoes, function(tp) {
+  ab    <- gerar_abundancia(S_demo, N_demo, tp)
+  n_ind <- pmax(MIN_IND, round(ab / sum(ab) * N_demo))
+  tibble(tipo       = tp,
+         especie    = seq_along(n_ind),
+         abundancia = n_ind)
+})
+```
+
+## Figura 1: abundância por espécie e rank-abundância
+
+Painel A: número de indivíduos de cada espécie, com o mesmo eixo para as
+quatro distribuições. Painel B: as mesmas espécies ordenadas da mais
+abundante para a menos abundante, em escala logarítmica, que evidencia as
+espécies raras.
+
+```{r fig1-sad, fig.width = 11, fig.height = 5.5}
+# Ordem de apresentação: da maior para a menor equabilidade (como na Tabela 2)
+rotulos_sad <- c(uniforme = "Uniforme", linear = "Linear",
+                 lognormal = "Log-normal", geometrica = "Série geométrica")
+
+demo_rank <- demo_sad %>%
+  group_by(tipo) %>%
+  mutate(rank = rank(-abundancia, ties.method = "first")) %>%
+  ungroup() %>%
+  mutate(tipo = factor(rotulos_sad[tipo], levels = rotulos_sad))
+
+painel_a <- demo_sad %>%
+  mutate(tipo = factor(rotulos_sad[tipo], levels = rotulos_sad)) %>%
+  ggplot(aes(x = especie, y = abundancia)) +
+  geom_col() +
+  facet_wrap(~ tipo) +  # eixo y comum
+  theme_bw() +
+  labs(x = "Espécie (1 a 30, na ordem em que foram geradas)",
+       y = "Número de indivíduos")
+
+painel_b <- ggplot(demo_rank, aes(x = rank, y = abundancia, colour = tipo)) +
+  geom_line(linewidth = 1) +
+  geom_point() +
+  scale_y_log10() +
+  scale_colour_manual(values = cores_sad) +
+  theme_bw() +
+  theme(legend.position = "bottom") +
+  labs(x = "Rank da espécie (1 = mais abundante)",
+       y = "Número de indivíduos (escala log)",
+       colour = NULL)
+
+fig1 <- painel_a + painel_b +
+  plot_layout(widths = c(1.3, 1)) +
+  plot_annotation(tag_levels = "A")
+salvar_fig(fig1, "Figura1", 11, 5.5)
+```
+
+## Tabela descritiva
+
+O índice de Pielou (*J*) vai de ~1 (perfeitamente uniforme) a valores menores
+(mais desigual).
+
+```{r tabela-sad}
+tabela_sad <- demo_sad %>%
+  mutate(tipo = factor(rotulos_sad[tipo], levels = rotulos_sad)) %>%
+  group_by(tipo) %>%
+  summarise(
+    S        = n(),
+    N_total  = sum(abundancia),
+    minimo   = min(abundancia),
+    mediana  = median(abundancia),
+    media    = round(mean(abundancia), 1),
+    maximo   = max(abundancia),
+    pielou_J = round(diversity(abundancia) / log(n()), 3),
+    .groups  = "drop"
+  )
+
+kable(tabela_sad,
+      col.names = c("Distribuição", "S", "N total", "Mínimo", "Mediana",
+                    "Média", "Máximo", "Pielou J"),
+      caption = "Tabela 2 do artigo. Descrição das distribuições de abundância simuladas")
+```
+
+# Amostragem
+
+Sorteiam-se `n_amostra` indivíduos, sem reposição, e a amostra é repartida
+ao acaso entre *k* = 5 unidades amostrais. O esforço é definido pelo número de
+indivíduos coletados, e não por uma porcentagem da comunidade, porque em campo
+o consultor sabe quantos indivíduos coletou, mas não que fração da comunidade
+isso representa. A função também guarda a
+**cobertura real** da amostra: a proporção dos indivíduos da comunidade que
+pertencem às espécies detectadas. Na prática ela é desconhecida; aqui serve
+para validar a cobertura estimada.
+
+```{r amostrar}
+amostrar <- function(individuos, n_amostra, k = 5) {
+  n_amostra <- max(k, n_amostra)
+  sorteados <- sample(individuos, n_amostra, replace = FALSE)
+  sitio     <- sample.int(k, n_amostra, replace = TRUE)
+
+  tab <- table(factor(sitio, levels = seq_len(k)), sorteados)
+  mat <- matrix(as.integer(tab), nrow = k,
+                dimnames = list(seq_len(k), colnames(tab)))
+
+  abund_com <- table(individuos)
+  attr(mat, "cobertura_real") <- sum(abund_com[colnames(mat)]) / length(individuos)
+  mat
+}
+```
+
+# Estimadores e cobertura
+
+Chao1, iChao1 e ACE usam abundância; os demais, incidência. O **iChao**
+(Chiu et al. 2014) usa a forma completa de Chao & Chiu (2016, eqs. 6c e 11c):
+
+Ŝ~iChao1~ = Ŝ~Chao1~ + [(n − 3)/n] · [f~3~/(4f~4~)] · max{f~1~ − [(n − 3)/(n − 1)] · f~2~f~3~/(2f~4~), 0}
+
+No iChao2, troca-se f~1~…f~4~ por Q~1~…Q~4~ e *n* pelo número de unidades
+*T*. Quando f~4~ (ou Q~4~) = 0, usa-se 1 no denominador.
+
+A **cobertura amostral estimada** (Chao & Jost 2012) usa só singletons (f~1~),
+doubletons (f~2~) e o número de indivíduos (*n*), que o consultor tem na
+planilha:
+
+Ĉ = 1 − (f~1~/n) · [(n − 1)f~1~ / ((n − 1)f~1~ + 2f~2~)]
+
+Quando f~2~ = 0, usa-se (n − 1)(f~1~ − 1) / ((n − 1)(f~1~ − 1) + 2).
+
+```{r estimadores}
+f_k <- function(x, k) sum(x == k)
+
+ichao <- function(base, a1, a2, a3, a4, n) {
+  if (a4 == 0) a4 <- 1
+  base + ((n - 3) / n) * (a3 / (4 * a4)) *
+    max(a1 - ((n - 3) / (n - 1)) * (a2 * a3) / (2 * a4), 0)
+}
+
+cobertura_est <- function(x) {
+  x  <- x[x > 0]
+  n  <- sum(x); f1 <- f_k(x, 1); f2 <- f_k(x, 2)
+  if (f1 == 0) return(1)
+  a <- if (f2 > 0) (n - 1) * f1 / ((n - 1) * f1 + 2 * f2)
+       else        (n - 1) * (f1 - 1) / ((n - 1) * (f1 - 1) + 2)
+  1 - (f1 / n) * a
+}
+
+estimadores <- function(mat) {
+  sp  <- specpool(mat)               # Chao2, Jack1, Jack2, Boot, Species
+  er  <- estimateR(colSums(mat))     # Chao1, ACE
+  ice <- tryCatch(as.numeric(fossil::ICE(as.data.frame(mat), taxa.row = FALSE)),
+                  error = function(e) NA_real_)
+
+  ab  <- colSums(mat)                # abundância por espécie
+  inc <- colSums(mat > 0)            # incidência por espécie
+  n   <- sum(ab)
+  T   <- nrow(mat)
+
+  chao1 <- unname(er["S.chao1"])
+  chao2 <- sp$chao
+
+  tibble(
+    Sobs     = sp$Species,
+    Chao1    = chao1,
+    iChao1   = ichao(chao1, f_k(ab, 1),  f_k(ab, 2),  f_k(ab, 3),  f_k(ab, 4),  n),
+    ACE      = unname(er["S.ACE"]),
+    Chao2    = chao2,
+    iChao2   = ichao(chao2, f_k(inc, 1), f_k(inc, 2), f_k(inc, 3), f_k(inc, 4), T),
+    ICE      = ice,
+    Jack1    = sp$jack1,
+    Jack2    = sp$jack2,
+    Boot     = sp$boot,
+    cob_est  = cobertura_est(ab),
+    cob_real = attr(mat, "cobertura_real"),
+    n_ind    = n
+  )
+}
+```
+
+# Simulação
+
+Desenho fatorial: 4 SADs × 3 riquezas × 3 esforços × 200 réplicas = 7.200
+amostras. A comunidade tem N = 200 × S indivíduos.
+
+O esforço é o número de indivíduos coletados, proporcional à riqueza. Os
+níveis foram calibrados pela cobertura amostral, e não pelo número de
+indivíduos por espécie: foram escolhidos para que as amostras fossem de
+incompletas (cobertura média ≈ 0,7) a quase completas (≈ 0,97).
+
+| Esforço | Indivíduos coletados | S = 10 | S = 30 | S = 70 | Fração da comunidade | Cobertura média esperada |
+|---|---|---|---|---|---|---|
+| Baixo | 1 × S | 10 | 30 | 70 | 0,5% | ≈ 0,73 |
+| Intermediário | 2 × S | 20 | 60 | 140 | 1% | ≈ 0,89 |
+| Alto  | 4 × S | 40 | 120 | 280 | 2% | ≈ 0,97 |
+
+O esforço foi definido pela cobertura resultante, e não pelo número de
+indivíduos por espécie de inventários de campo, porque a relação entre esse
+número e a completude da amostra depende da distribuição de abundância.
+
+> O chunk usa `cache = TRUE`: só é refeito quando o código dele muda.
+
+```{r simulacao, cache = TRUE}
+set.seed(123456789)
+
+riquezas <- c(10, 30, 70)
+esforcos <- c(Baixo = 1, Intermediário = 2, Alto = 4)   # indivíduos coletados por espécie da comunidade
+n_rep    <- 200
+
+grade <- expand_grid(tipo = distribuicoes, S = riquezas,
+                     esforco = names(esforcos), rep = seq_len(n_rep))
+
+resultados <- grade %>%
+  mutate(res = pmap(list(tipo, S, esforco), function(tipo, S, esforco) {
+    com <- gerar_comunidade(S, N = N_POR_ESPECIE * S, tipo = tipo)
+    estimadores(amostrar(com, n_amostra = esforcos[[esforco]] * S, k = 5))
+  })) %>%
+  unnest(res) %>%
+  mutate(id      = row_number(),
+         esforco = factor(esforco, levels = names(esforcos)))
+```
+
+```{r formato-longo}
+estims <- c("Chao1", "iChao1", "ACE", "Chao2", "iChao2",
+            "ICE", "Jack1", "Jack2", "Boot")
+todos  <- c("Sobs", estims)
+
+longo <- resultados %>%
+  pivot_longer(all_of(todos), names_to = "estimador", values_to = "valor") %>%
+  mutate(valor     = if_else(is.finite(valor), valor, NA_real_),
+         erro_rel  = (valor - S) / S * 100,
+         estimador = factor(estimador, levels = todos),
+         tipo      = factor(tipo, levels = names(rotulos_sad)))
+
+# Estimativas não calculáveis (NA/Inf), excluídas das métricas
+falhas <- longo %>%
+  group_by(estimador) %>%
+  summarise(falhas = sum(is.na(valor)), .groups = "drop") %>%
+  filter(falhas > 0)
+
+if (nrow(falhas) == 0) {
+  "Todas as estimativas foram calculadas (nenhuma falha)."
+} else {
+  kable(falhas, caption = "Estimativas não calculáveis")
+}
+```
+
+# Desempenho por cenário (Parte 1)
+
+O desempenho é medido pelo **RMSE relativo** (RMSE / S × 100), que junta
+acurácia e precisão num só número e permite comparar riquezas diferentes.
+Quanto menor, melhor. O viés e o DP de todos os cenários e esforços vão para o
+material suplementar (arquivo S3).
+
+```{r desempenho}
+desempenho <- longo %>%
+  filter(!is.na(erro_rel)) %>%
+  group_by(tipo, S, esforco, estimador) %>%
+  summarise(
+    vies_rel = mean(erro_rel),
+    dp_rel   = sd(erro_rel),
+    rmse_rel = sqrt(mean(erro_rel^2)),
+    .groups  = "drop"
+  )
+
+write_csv(desempenho, "S3_desempenho_por_cenario.csv")
+
+desempenho %>%
+  filter(esforco == "Intermediário") %>%
+  select(tipo, S, estimador, rmse_rel) %>%
+  mutate(rmse_rel = round(rmse_rel, 1)) %>%
+  pivot_wider(names_from = estimador, values_from = rmse_rel) %>%
+  arrange(tipo, S) %>%
+  kable(caption = "RMSE relativo (%) com esforço intermediário (2 × S indivíduos coletados)")
+```
+
+Efeito do esforço: RMSE relativo de cada estimador em cada nível de esforço,
+com todas as distribuições e riquezas juntas.
+
+```{r efeito-esforco}
+longo %>%
+  filter(!is.na(erro_rel)) %>%
+  group_by(esforco, estimador) %>%
+  summarise(rmse = round(sqrt(mean(erro_rel^2)), 1), .groups = "drop") %>%
+  pivot_wider(names_from = esforco, values_from = rmse) %>%
+  kable(caption = "RMSE relativo (%) por nível de esforço (todas as distribuições e riquezas)")
+```
+
+```{r fig-desempenho, fig.height = 9}
+fig2 <- desempenho %>%
+  filter(esforco == "Intermediário") %>%
+  mutate(eh_sobs = if_else(estimador == "Sobs", "Sobs (riqueza observada)", "Estimador"),
+         tipo    = factor(rotulos_sad[as.character(tipo)], levels = rotulos_sad),
+         S       = paste("S =", S)) %>%
+  ggplot(aes(x = reorder(estimador, -rmse_rel), y = rmse_rel, fill = eh_sobs)) +
+  geom_col() +
+  scale_fill_manual(values = c("Estimador" = "grey55",
+                               "Sobs (riqueza observada)" = "#D55E00")) +
+  facet_grid(S ~ tipo) +
+  coord_flip() +
+  theme_bw() +
+  theme(legend.position = "bottom") +
+  labs(x = NULL,
+       y = "RMSE relativo (%)",
+       fill = NULL)
+salvar_fig(fig2, "Figura2", 7, 9)
+```
+
+# A cobertura estimada acompanha a real?
+
+A regra de decisão usa a cobertura estimada (Chao & Jost 2012), porque é a única que o consultor
+consegue calcular. Ela só serve se acompanhar a real. O gráfico mostra isso
+visualmente (os pontos devem ficar perto da diagonal), e a tabela abaixo dele
+dá os números, por nível de esforço e no total:
+
+- **Correlação (Pearson):** quanto mais perto de 1, mais as duas andam juntas.
+- **Diferença média (estimada − real):** negativa = a cobertura estimada
+  subestima a real; positiva = superestima.
+- **Diferença absoluta média:** o erro típico da cobertura estimada, em
+  unidades de cobertura (0,02 = 2 pontos percentuais).
+
+```{r fig-cobertura-valida, fig.height = 5, fig.width = 11}
+fig3 <- resultados %>%
+  mutate(tipo = factor(rotulos_sad[as.character(tipo)], levels = rotulos_sad)) %>%
+  ggplot(aes(cob_real, cob_est, colour = tipo)) +
+  geom_abline(linetype = 2) +
+  geom_point(alpha = 0.25, size = 0.8) +
+  facet_wrap(~ esforco, labeller = labeller(esforco = function(x) paste("Esforço", tolower(x)))) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  scale_colour_manual(values = cores_sad) +
+  guides(colour = guide_legend(override.aes = list(alpha = 1, size = 2))) +
+  theme_bw() +
+  labs(x = "Cobertura real", y = "Cobertura estimada",
+       colour = "Distribuição")
+salvar_fig(fig3, "Figura3", 11, 5)
+
+resumo_cob <- function(d) {
+  summarise(d,
+            correlacao = cor(cob_est, cob_real, method = "pearson"),
+            dif_media  = mean(cob_est - cob_real),
+            ic_inf     = dif_media - qt(0.975, n() - 1) * sd(cob_est - cob_real) / sqrt(n()),
+            ic_sup     = dif_media + qt(0.975, n() - 1) * sd(cob_est - cob_real) / sqrt(n()),
+            dif_abs    = mean(abs(cob_est - cob_real)))
+}
+
+resultados %>%
+  mutate(esforco = as.character(esforco)) %>%
+  group_by(esforco) %>%
+  resumo_cob() %>%
+  bind_rows(resultados %>% resumo_cob() %>% mutate(esforco = "Todos")) %>%
+  relocate(esforco) %>%
+  arrange(match(esforco, c(names(esforcos), "Todos"))) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+  kable(col.names = c("Esforço", "Correlação de Pearson (estimada × real)",
+                      "Diferença média (estimada − real)",
+                      "IC 95% inferior", "IC 95% superior",
+                      "Diferença absoluta média"),
+        caption = "Cobertura estimada contra cobertura real, por esforço amostral")
+```
+
+A diferença média geral pode esconder desvios de sinais opostos entre
+distribuições. A tabela abaixo mostra a diferença média (estimada − real) por
+distribuição e esforço: valores negativos indicam que a cobertura estimada
+ficou abaixo da real.
+
+```{r cobertura-por-sad}
+resultados %>%
+  mutate(tipo = factor(rotulos_sad[tipo], levels = rotulos_sad)) %>%
+  group_by(tipo, esforco) %>%
+  summarise(dif_media = mean(cob_est - cob_real), .groups = "drop") %>%
+  mutate(dif_media = round(dif_media, 3)) %>%
+  pivot_wider(names_from = esforco, values_from = dif_media) %>%
+  kable(caption = "Diferença média entre cobertura estimada e real, por distribuição e esforço")
+```
+
+# Qual estimador erra menos em cada quintil de cobertura?
+
+As 7.200 amostras são divididas em **quintis** da cobertura estimada: cinco
+grupos com cerca de 20% das amostras cada, do Q1 (amostras mais incompletas)
+ao Q5 (mais completas). Se muitas amostras tiverem cobertura exatamente igual
+a 1, dois quintis podem coincidir e são unidos.
+
+```{r quintis}
+cortes   <- unique(quantile(resultados$cob_est, probs = seq(0, 1, 0.2)))
+n_faixas <- length(cortes) - 1
+
+fmt <- function(x) format(round(x, 2), nsmall = 2, decimal.mark = ",")
+rotulos <- paste0("Q", seq_len(n_faixas), " (",
+                  fmt(head(cortes, -1)), "–", fmt(tail(cortes, -1)), ")")
+
+resultados <- resultados %>%
+  mutate(faixa = cut(cob_est, cortes, labels = rotulos, include.lowest = TRUE))
+longo <- longo %>%
+  left_join(resultados %>% select(id, faixa), by = "id")
+
+por_faixa <- longo %>%
+  filter(!is.na(erro_rel)) %>%
+  group_by(faixa, estimador) %>%
+  summarise(n    = n(),
+            vies = mean(erro_rel),
+            rmse = sqrt(mean(erro_rel^2)),
+            q025 = quantile(erro_rel, 0.025),
+            q975 = quantile(erro_rel, 0.975),
+            .groups = "drop")
+
+por_faixa %>%
+  select(faixa, estimador, rmse) %>%
+  mutate(rmse = round(rmse, 1)) %>%
+  pivot_wider(names_from = estimador, values_from = rmse) %>%
+  kable(caption = "RMSE relativo (%) por quintil de cobertura estimada")
+```
+
+## Composição dos quintis
+
+Que amostras caem em cada quintil? Se os quintis reunirem sobretudo certos
+esforços ou distribuições, o erro por quintil reflete essa composição, e não
+só a completude das amostras.
+
+```{r composicao-quintis}
+comp <- resultados %>%
+  mutate(tipo = factor(rotulos_sad[tipo], levels = rotulos_sad))
+
+# % das amostras de cada quintil por nível de esforço
+comp %>%
+  count(faixa, esforco) %>%
+  group_by(faixa) %>%
+  mutate(pct = round(100 * n / sum(n))) %>%
+  select(-n) %>%
+  pivot_wider(names_from = esforco, values_from = pct, values_fill = 0) %>%
+  kable(caption = "Composição de cada quintil por nível de esforço (% das amostras do quintil)")
+
+# % das amostras de cada quintil por distribuição de abundância
+comp %>%
+  count(faixa, tipo) %>%
+  group_by(faixa) %>%
+  mutate(pct = round(100 * n / sum(n))) %>%
+  select(-n) %>%
+  pivot_wider(names_from = tipo, values_from = pct, values_fill = 0) %>%
+  kable(caption = "Composição de cada quintil por distribuição de abundância (% das amostras do quintil)")
+```
+
+Viés do Jackknife 1 e da riqueza observada por distribuição, dentro de cada
+quintil. Mostra quais distribuições respondem pelas maiores subestimativas.
+
+```{r vies-quintil-sad}
+longo %>%
+  filter(estimador %in% c("Sobs", "Jack1"), !is.na(erro_rel)) %>%
+  mutate(tipo = factor(rotulos_sad[as.character(tipo)], levels = rotulos_sad)) %>%
+  group_by(estimador, faixa, tipo) %>%
+  summarise(vies = round(mean(erro_rel), 1), n = n(), .groups = "drop") %>%
+  mutate(valor = paste0(vies, " (n = ", n, ")")) %>%
+  select(-vies, -n) %>%
+  pivot_wider(names_from = tipo, values_from = valor, values_fill = "—") %>%
+  arrange(estimador, faixa) %>%
+  kable(caption = "Viés relativo (%) por quintil e distribuição de abundância (n = número de amostras)")
+```
+
+## Incerteza do RMSE
+
+Intervalo de confiança de 95% do RMSE de cada estimador em cada quintil, por
+reamostragem (bootstrap) das amostras do quintil, com 1.000 repetições.
+Diferenças entre estimadores cujos intervalos se sobrepõem bastante devem ser
+tratadas como empate.
+
+```{r ic-rmse}
+set.seed(2024)
+B <- 1000
+ic_rmse <- longo %>%
+  filter(!is.na(erro_rel)) %>%
+  group_by(faixa, estimador) %>%
+  summarise(
+    rmse = sqrt(mean(erro_rel^2)),
+    boot = list(replicate(B, sqrt(mean(sample(erro_rel, replace = TRUE)^2)))),
+    .groups = "drop") %>%
+  mutate(ic_inf = map_dbl(boot, ~ quantile(.x, 0.025)),
+         ic_sup = map_dbl(boot, ~ quantile(.x, 0.975))) %>%
+  select(-boot)
+
+write_csv(ic_rmse, "S4_ic_rmse_por_quintil.csv")
+
+ic_rmse %>%
+  mutate(valor = paste0(round(rmse, 1), " [", round(ic_inf, 1), "; ", round(ic_sup, 1), "]")) %>%
+  select(faixa, estimador, valor) %>%
+  pivot_wider(names_from = faixa, values_from = valor) %>%
+  kable(caption = "RMSE relativo (%) e IC 95% (bootstrap) por quintil de cobertura estimada")
+```
+
+```{r fig-rmse-quintil, fig.height = 6}
+# O eixo é limitado para não achatar as diferenças entre os estimadores.
+# Valores acima do limite são desenhados NO limite, com um triângulo e o valor real.
+LIM_Y   <- 60
+LIM_INF <- floor(min(por_faixa$rmse) / 10) * 10   # piso do eixo (ex.: 10%)
+
+graf_faixa <- por_faixa %>%
+  mutate(fora      = rmse > LIM_Y,
+         rmse_graf = pmin(rmse, LIM_Y))
+
+fig4 <- ggplot(graf_faixa, aes(faixa, rmse_graf, colour = estimador, group = estimador)) +
+  geom_line(aes(linetype = estimador == "Sobs"), linewidth = 0.8) +
+  geom_point(data = filter(graf_faixa, !fora), aes(shape = estimador), size = 2.2) +
+  geom_point(data = filter(graf_faixa, fora), shape = 17, size = 3.5) +   # triângulo = fora da escala
+  geom_text(data = filter(graf_faixa, fora),
+            aes(label = paste0(estimador, ": ", round(rmse), "%")),
+            hjust = -0.2, vjust = 1.3, size = 3.4, show.legend = FALSE) +
+  scale_linetype_manual(values = c(`FALSE` = "solid", `TRUE` = "dashed"), guide = "none") +
+  scale_colour_manual(values = cores_est) +
+  scale_shape_manual(values = formas_est) +
+  coord_cartesian(ylim = c(LIM_INF, LIM_Y)) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1)) +
+  labs(x = "Quintil de cobertura estimada", y = "RMSE relativo (%)",
+       colour = "Estimador", shape = "Estimador")
+fig4   # salva junto com o ranking, como Figura 4 (painéis A e B)
+```
+
+## Tabela de decisão
+
+Para cada quintil: o erro do Jackknife 1 (estimador padrão), com viés e
+intervalo de 95% do erro entre amostras (percentis 2,5 e 97,5); o estimador
+alternativo de menor RMSE; e, como referência, o erro de usar só a riqueza
+observada (Sobs).
+
+```{r tabela-decisao}
+sobs_faixa <- por_faixa %>%
+  filter(estimador == "Sobs") %>%
+  select(faixa, rmse_sobs = rmse)
+
+jack1_faixa <- por_faixa %>%
+  filter(estimador == "Jack1") %>%
+  transmute(faixa,
+            rmse_jack1 = rmse,
+            vies_jack1 = vies,
+            ic95_jack1 = paste(sprintf("%+d", as.integer(round(q025))), "a",
+                               sprintf("%+d", as.integer(round(q975)))))
+
+alternativo <- por_faixa %>%
+  filter(!estimador %in% c("Sobs", "Jack1")) %>%
+  group_by(faixa) %>%
+  slice_min(rmse, n = 1, with_ties = FALSE) %>%
+  transmute(faixa, alternativo = as.character(estimador), rmse_alt = rmse)
+
+decisao <- jack1_faixa %>%
+  left_join(alternativo, by = "faixa") %>%
+  left_join(sobs_faixa, by = "faixa")
+
+decisao %>%
+  mutate(across(where(is.numeric), ~ round(.x, 1))) %>%
+  kable(col.names = c("Quintil de cobertura", "RMSE Jackknife 1 (%)",
+                      "Viés Jackknife 1 (%)", "Intervalo de 95% do erro (%)",
+                      "Melhor alternativo", "RMSE do alternativo (%)",
+                      "RMSE do Sobs (%)"),
+        caption = "Tabela 3 do artigo. Erro do Jackknife 1 e do estimador alternativo de menor erro em cada faixa de cobertura estimada")
+```
+
+# Ranking final
+
+Em cada quintil de cobertura, os nove estimadores são ordenados pelo RMSE
+relativo (1 = menor erro). O ranking final usa a posição média nos quintis,
+que têm cerca do mesmo número de amostras. O RMSE geral (todas as
+amostras juntas) aparece como desempate e como referência.
+
+```{r ranking-final}
+rank_faixa <- por_faixa %>%
+  filter(estimador != "Sobs") %>%
+  group_by(faixa) %>%
+  mutate(pos = rank(rmse, ties.method = "min")) %>%
+  ungroup()
+
+geral <- longo %>%
+  filter(estimador != "Sobs", !is.na(erro_rel)) %>%
+  group_by(estimador) %>%
+  summarise(rmse_geral = sqrt(mean(erro_rel^2)),
+            vies_geral = mean(erro_rel), .groups = "drop")
+
+rank_final <- rank_faixa %>%
+  group_by(estimador) %>%
+  summarise(posicao_media = mean(pos),
+            vezes_1o      = sum(pos == 1),
+            pior_posicao  = max(pos), .groups = "drop") %>%
+  left_join(geral, by = "estimador") %>%
+  arrange(posicao_media, rmse_geral) %>%
+  mutate(rank = row_number()) %>%
+  relocate(rank)
+
+rank_final %>%
+  mutate(across(c(posicao_media, rmse_geral, vies_geral), ~ round(.x, 1))) %>%
+  kable(col.names = c("Rank", "Estimador", "Posição média",
+                      paste0("Vezes em 1º (de ", n_faixas, ")"),
+                      "Pior posição", "RMSE geral (%)", "Viés geral (%)"),
+        caption = "Tabela 4 do artigo. Ranking final dos estimadores")
+```
+
+```{r fig-ranking, fig.height = 5.5}
+fig5 <- rank_faixa %>%
+  mutate(estimador = factor(estimador, levels = rev(rank_final$estimador))) %>%
+  ggplot(aes(faixa, estimador, fill = pos)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = pos), size = 4) +
+  scale_fill_viridis_c(direction = -1, begin = 0.3, guide = "none") +  # evita tons muito escuros sob o texto
+  theme_minimal() +
+  labs(x = "Quintil de cobertura estimada", y = NULL)
+fig5
+
+# Figura 4 do artigo: erro por quintil (A) e posição no ranking (B)
+fig4_final <- fig4 / fig5 +
+  plot_layout(heights = c(1, 0.9)) +
+  plot_annotation(tag_levels = "A")
+salvar_fig(fig4_final, "Figura4", 7.5, 10)
+```
+
+# Ambiente de execução
+
+```{r session}
+sessionInfo()
+```
+
+# Referências
+
+- Chao, A. & Chiu, C.-H. (2016). Species richness: estimation and comparison.
+  *Wiley StatsRef: Statistics Reference Online*, 1–26.
+- Chao, A. & Jost, L. (2012). Coverage-based rarefaction and extrapolation:
+  standardizing samples by completeness rather than size. *Ecology*, 93,
+  2533–2547.
+- Chiu, C.-H., Wang, Y.-T., Walther, B. A. & Chao, A. (2014). An improved
+  nonparametric lower bound of species richness via a modified Good–Turing
+  frequency formula. *Biometrics*, 70, 671–682.
